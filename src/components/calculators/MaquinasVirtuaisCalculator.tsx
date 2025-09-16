@@ -10,6 +10,7 @@ import { RadioGroup, RadioGroupItem } from "@/components/ui/radio-group";
 import { Checkbox } from '@/components/ui/checkbox';
 
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs';
+import VMCommissionsSection from './VMCommissionsSection';
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table';
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select';
 import {
@@ -33,7 +34,8 @@ import {
     HardDrive,
     Network,
     PlusCircle,
-    FilePenLine
+    FilePenLine,
+    ArrowLeft
 } from 'lucide-react';
 
 // Import shared components
@@ -85,6 +87,8 @@ interface Product {
 
 interface Proposal {
     id: string; // ID do documento no Firestore
+    baseId: string;
+    version: number;
     userId: string; // ID do usuário que criou a proposta
     client: ClientData;
     accountManager: AccountManagerData;
@@ -92,27 +96,40 @@ interface Proposal {
     totalSetup: number;
     totalMonthly: number;
     createdAt: string;
+    status: string;
 }
 
 import { Separator } from '@/components/ui/separator';
 import { useAuth } from '@/hooks/use-auth';
 import { db } from '@/lib/firebase';
-import { collection, query, where, getDocs, addDoc, updateDoc, deleteDoc, doc, serverTimestamp } from 'firebase/firestore';
+import { collection, query, where, getDocs, getDoc, addDoc, updateDoc, deleteDoc, doc, serverTimestamp, setDoc } from 'firebase/firestore';
+import { toast } from 'sonner';
 
 
-const MaquinasVirtuaisCalculator = () => {
-    const { user } = useAuth();
+interface MaquinasVirtuaisCalculatorProps {
+    onBackToDashboard?: () => void;
+}
+
+const MaquinasVirtuaisCalculator = ({ onBackToDashboard }: MaquinasVirtuaisCalculatorProps) => {
+    // Initialize auth hook
+    const auth = useAuth();
+    const currentUser = auth?.user;
+    console.log("User role:", currentUser?.role);
 
     // Estados de gerenciamento de propostas
     const [proposals, setProposals] = useState<Proposal[]>([]);
     const [currentProposal, setCurrentProposal] = useState<Proposal | null>(null);
-    const [viewMode, setViewMode] = useState<'search' | 'client-form' | 'calculator'>('search');
+    const [viewMode, setViewMode] = useState<'search' | 'client-form' | 'calculator' | 'proposal-summary'>('search');
     const [showClientForm, setShowClientForm] = useState(false);
     const [searchTerm, setSearchTerm] = useState<string>('');
+
+    const filteredProposals = proposals.filter((p) => p.client?.name?.toLowerCase().includes(searchTerm.toLowerCase()))
 
     // Estados dos dados do cliente e gerente
     const [clientData, setClientData] = useState<ClientData>({
         name: '',
+        contact: '',
+        projectName: '',
         email: '',
         phone: ''
     });
@@ -122,6 +139,7 @@ const MaquinasVirtuaisCalculator = () => {
         phone: ''
     });
     const [addedProducts, setAddedProducts] = useState<Product[]>([]);
+    const [selectedStatus, setSelectedStatus] = useState<string>('Aguardando Aprovação do Cliente');
 
     // Estados PABX
     const [pabxExtensions, setPabxExtensions] = useState<number>(0);
@@ -134,6 +152,20 @@ const MaquinasVirtuaisCalculator = () => {
     const [includeAIAgent, setIncludeAIAgent] = useState(false);
     const [selectedAIAgentPlan, setSelectedAIAgentPlan] = useState('');
 
+    // Estados para DRE
+    const [isEditingTaxes, setIsEditingTaxes] = useState<boolean>(false);
+    const [taxRates, setTaxRates] = useState({
+        banda: 2.09,
+        fundraising: 0,
+        rate: 24,
+        pis: 1.65,
+        cofins: 7.6,
+        margem: 15,
+        csll: 9,
+        irpj: 15,
+        custoDesp: 10
+    });
+
     // Estados SIP
     const [selectedSipPlan, setSelectedSipPlan] = useState<string>('');
     const [sipAdditionalChannels, setSipAdditionalChannels] = useState<number>(0);
@@ -141,32 +173,112 @@ const MaquinasVirtuaisCalculator = () => {
     const [sipIncludeSetup, setSipIncludeSetup] = useState<boolean>(true);
     const [sipResult, setSipResult] = useState<SIPResult | null>(null);
 
+    const fetchProposals = React.useCallback(async () => {
+        if (!currentUser || !currentUser.role || !db) {
+            setProposals([]);
+            return;
+        }
+
+        const proposalsCol = collection(db, 'proposals');
+        const prefix = 'Prop_MV_';
+        let q;
+        if (currentUser.role === 'admin' || currentUser.role === 'diretor') {
+            q = query(proposalsCol, where('baseId', '>=', prefix), where('baseId', '<', prefix + 'z'));
+        } else {
+            q = query(proposalsCol, where('userId', '==', currentUser.uid));
+        }
+
+        try {
+            const querySnapshot = await getDocs(q);
+            const proposalsData = querySnapshot.docs
+                .map(doc => ({ ...doc.data(), id: doc.id } as Proposal))
+                .filter(p => p.baseId && p.baseId.startsWith(prefix));
+            setProposals(proposalsData);
+        } catch (error) {
+            console.error("Erro ao buscar propostas: ", error);
+        }
+    }, [currentUser, db]);
+
     useEffect(() => {
-        const fetchProposals = async () => {
-            if (!user || !user.role || !db) {
-                setProposals([]);
-                return;
-            }
+        fetchProposals();
+    }, [fetchProposals]);
 
-            const proposalsCol = collection(db, 'proposals');
-            let q;
-            if (user.role === 'admin') {
-                q = query(proposalsCol);
-            } else {
-                q = query(proposalsCol, where('userId', '==', user.uid));
-            }
+    useEffect(() => {
+        const fetchPricingSettings = async () => {
+            if (!currentUser || !db) return;
 
+            const settingsRef = doc(db, 'vmPricingSettings', currentUser.uid);
             try {
-                const querySnapshot = await getDocs(q);
-                const proposalsData = querySnapshot.docs.map(doc => ({ ...doc.data(), id: doc.id } as Proposal));
-                setProposals(proposalsData);
+                const docSnap = await getDoc(settingsRef);
+
+                if (docSnap.exists()) {
+                    const data = docSnap.data();
+                    setMarkup(data.markup || 30);
+                    setCommissionPercentage(data.commissionPercentage || 3);
+                    setSetupFee(data.setupFee || 500);
+                    setManagementAndSupportCost(data.managementAndSupportCost || 250);
+                    setVcpuWindowsCost(data.vcpuWindowsCost || 15);
+                    setVcpuWindowsCostDisplay(data.vcpuWindowsCost?.toString() || "15");
+                    setVcpuLinuxCost(data.vcpuLinuxCost || 10);
+                    setVcpuLinuxCostDisplay(data.vcpuLinuxCost?.toString() || "10");
+                    setRamCost(data.ramCost || 8);
+                    setRamCostDisplay(data.ramCost?.toString() || "8");
+                    setHddSasCost(data.hddSasCost || 0.5);
+                    setHddSasCostDisplay(data.hddSasCost?.toString() || "0.5");
+                    setSsdPerformanceCost(data.ssdPerformanceCost || 1.5);
+                    setSsdPerformanceCostDisplay(data.ssdPerformanceCost?.toString() || "1.5");
+                    setNvmeCost(data.nvmeCost || 2.5);
+                    setNvmeCostDisplay(data.nvmeCost?.toString() || "2.5");
+                    setNetwork1GbpsCost(data.network1GbpsCost || 0);
+                    setNetwork1GbpsCostDisplay(data.network1GbpsCost?.toString() || "0");
+                    setNetwork10GbpsCost(data.network10GbpsCost || 100);
+                    setNetwork10GbpsCostDisplay(data.network10GbpsCost?.toString() || "100");
+                    setWindowsServerCost(data.windowsServerCost || 135);
+                    setWindowsServerCostDisplay(data.windowsServerCost?.toString() || "135");
+                    setWindows10ProCost(data.windows10ProCost || 120);
+                    setWindows10ProCostDisplay(data.windows10ProCost?.toString() || "120");
+                    setUbuntuCost(data.ubuntuCost || 0);
+                    setUbuntuCostDisplay(data.ubuntuCost?.toString() || "0");
+                    setCentosCost(data.centosCost || 0);
+                    setCentosCostDisplay(data.centosCost?.toString() || "0");
+                    setDebianCost(data.debianCost || 0);
+                    setDebianCostDisplay(data.debianCost?.toString() || "0");
+                    setRockyLinuxCost(data.rockyLinuxCost || 0);
+                    setRockyLinuxCostDisplay(data.rockyLinuxCost?.toString() || "0");
+                    setBackupCostPerGb(data.backupCostPerGb || 0);
+                    setBackupCostPerGbDisplay(data.backupCostPerGb?.toString() || "0");
+                    setAdditionalIpCost(data.additionalIpCost || 0);
+                    setAdditionalIpCostDisplay(data.additionalIpCost?.toString() || "0");
+                    setSnapshotCost(data.snapshotCost || 0);
+                    setSnapshotCostDisplay(data.snapshotCost?.toString() || "0");
+                    setVpnSiteToSiteCost(data.vpnSiteToSiteCost || 0);
+                    setVpnSiteToSiteCostDisplay(data.vpnSiteToSiteCost?.toString() || "0");
+                    setContractDiscounts(data.contractDiscounts || {});
+                    setSelectedTaxRegime(data.taxRegime || 'simples');
+                    setPisCofins(data.pisCofins?.toString() || '0');
+                    setIss(data.iss?.toString() || '0');
+                    setCsllIr(data.csllIr?.toString() || '0');
+                }
             } catch (error) {
-                console.error("Erro ao buscar propostas: ", error);
+                console.error('Erro ao carregar configurações de preços:', error);
             }
         };
 
-        fetchProposals();
-    }, [user]);
+        fetchPricingSettings();
+    }, [currentUser, db]);
+
+    // Load tax rates from localStorage
+    useEffect(() => {
+        const savedTaxRates = localStorage.getItem('vmTaxRates');
+        if (savedTaxRates) {
+            try {
+                const parsedRates = JSON.parse(savedTaxRates);
+                setTaxRates(parsedRates);
+            } catch (error) {
+                console.error('Error loading tax rates from localStorage:', error);
+            }
+        }
+    }, []);
 
     // Estados para regime tributário
     const [selectedTaxRegime, setSelectedTaxRegime] = useState<string>('lucro_real');
@@ -174,13 +286,16 @@ const MaquinasVirtuaisCalculator = () => {
     const [iss, setIss] = useState<string>('5,00');
     const [csllIr, setCsllIr] = useState<string>('8,88');
 
-    // Cálculo do total de impostos
-    const totalTaxes = useMemo(() => {
+    // Cálculo de impostos
+    const revenueTaxes = useMemo(() => {
         const pisCofinsParsed = parseFloat(pisCofins.replace(',', '.')) || 0;
         const issParsed = parseFloat(iss.replace(',', '.')) || 0;
-        const csllIrParsed = parseFloat(csllIr.replace(',', '.')) || 0;
-        return pisCofinsParsed + issParsed + csllIrParsed;
-    }, [pisCofins, iss, csllIr]);
+        return pisCofinsParsed + issParsed;
+    }, [pisCofins, iss]);
+
+    const profitTaxes = useMemo(() => {
+        return parseFloat(csllIr.replace(',', '.')) || 0;
+    }, [csllIr]);
 
     // Estado para controle de abas
     const [activeTab, setActiveTab] = useState<string>('calculator');
@@ -197,25 +312,33 @@ const MaquinasVirtuaisCalculator = () => {
     const [vmAdditionalIp, setVmAdditionalIp] = useState<boolean>(false);
     const [vmSnapshot, setVmSnapshot] = useState<boolean>(false);
     const [vmVpnSiteToSite, setVmVpnSiteToSite] = useState<boolean>(false);
+    const [includeReferralPartner, setIncludeReferralPartner] = useState<boolean>(false);
     const [vmContractPeriod, setVmContractPeriod] = useState<number>(12);
 
     // Estados para configurações de preço
     const [markup, setMarkup] = useState<number>(30);
-    const [estimatedNetMargin, setEstimatedNetMargin] = useState<number>(0);
     const [commissionPercentage, setCommissionPercentage] = useState<number>(3);
     const [setupFee, setSetupFee] = useState<number>(500);
+    const [managementAndSupportCost, setManagementAndSupportCost] = useState<number>(250);
+    const [contractDiscounts, setContractDiscounts] = useState<{ [key: number]: number }>({
+        12: 0,
+        24: 5,
+        36: 10,
+        48: 15,
+        60: 20,
+    });
+
+    // Descontos
+    const [directorDiscountPercentage, setDirectorDiscountPercentage] = useState<number>(0);
+    const [appliedDirectorDiscountPercentage, setAppliedDirectorDiscountPercentage] = useState<number>(0);
+    const [applySalespersonDiscount, setApplySalespersonDiscount] = useState<boolean>(false);
 
     // Cálculo do desconto contratual baseado no período
     const contractDiscount = useMemo(() => {
-        switch (vmContractPeriod) {
-            case 12: return 0;
-            case 24: return 5;
-            case 36: return 10;
-            case 48: return 15;
-            case 60: return 20;
-            default: return 0;
-        }
-    }, [vmContractPeriod]);
+        return contractDiscounts[vmContractPeriod] || 0;
+    }, [vmContractPeriod, contractDiscounts]);
+
+    
 
     // Estados para custos de recursos VM
     const [vcpuWindowsCost, setVcpuWindowsCost] = useState<number>(15);
@@ -237,6 +360,26 @@ const MaquinasVirtuaisCalculator = () => {
     const [snapshotCost, setSnapshotCost] = useState<number>(25);
     const [vpnSiteToSiteCost, setVpnSiteToSiteCost] = useState<number>(50);
 
+    // Estados para exibição dos custos (strings para permitir vírgula)
+    const [vcpuWindowsCostDisplay, setVcpuWindowsCostDisplay] = useState<string>("15");
+    const [vcpuLinuxCostDisplay, setVcpuLinuxCostDisplay] = useState<string>("10");
+    const [ramCostDisplay, setRamCostDisplay] = useState<string>("8");
+    const [hddSasCostDisplay, setHddSasCostDisplay] = useState<string>("0,5");
+    const [ssdPerformanceCostDisplay, setSsdPerformanceCostDisplay] = useState<string>("1,5");
+    const [nvmeCostDisplay, setNvmeCostDisplay] = useState<string>("2,5");
+    const [network1GbpsCostDisplay, setNetwork1GbpsCostDisplay] = useState<string>("0");
+    const [network10GbpsCostDisplay, setNetwork10GbpsCostDisplay] = useState<string>("100");
+    const [windowsServerCostDisplay, setWindowsServerCostDisplay] = useState<string>("135");
+    const [windows10ProCostDisplay, setWindows10ProCostDisplay] = useState<string>("120");
+    const [ubuntuCostDisplay, setUbuntuCostDisplay] = useState<string>("0");
+    const [centosCostDisplay, setCentosCostDisplay] = useState<string>("0");
+    const [debianCostDisplay, setDebianCostDisplay] = useState<string>("0");
+    const [rockyLinuxCostDisplay, setRockyLinuxCostDisplay] = useState<string>("0");
+    const [backupCostPerGbDisplay, setBackupCostPerGbDisplay] = useState<string>("1,25");
+    const [additionalIpCostDisplay, setAdditionalIpCostDisplay] = useState<string>("15");
+    const [snapshotCostDisplay, setSnapshotCostDisplay] = useState<string>("25");
+    const [vpnSiteToSiteCostDisplay, setVpnSiteToSiteCostDisplay] = useState<string>("50");
+
     // Dados para as tabelas de List Price
     const pabxListPriceData = {
         headers: ['Serviço', 'Até 10 ramais', 'De 11 a 20 ramais', 'De 21 a 30 ramais', 'De 31 a 50 ramais', 'De 51 a 100 ramais', 'De 101 a 500 ramais', 'De 501 a 1.000 ramais'],
@@ -255,7 +398,7 @@ const MaquinasVirtuaisCalculator = () => {
                 { title: 'SIP TARIFADO', span: 1 },
                 { title: 'SIP TARIFADO', span: 1 },
                 { title: 'SIP TARIFADO', span: 1 },
-                { title: 'SIP TARIFADO', span: 1 },
+                { title: 'SIP ILIMITADO', span: 1 },
                 { title: 'SIP ILIMITADO', span: 1 },
                 { title: 'SIP ILIMITADO', span: 1 },
                 { title: 'SIP ILIMITADO', span: 1 },
@@ -640,22 +783,93 @@ const MaquinasVirtuaisCalculator = () => {
         additionalIpCost, snapshotCost, vpnSiteToSiteCost
     ]);
 
-    // Consolida todos os cálculos de preços e valores derivados em um único hook useMemo.
-    // Isso garante a ordem de cálculo correta e evita erros de referência circular.
-    const { vmFinalPrice, markupValue, commissionValue } = useMemo(() => {
-        const baseCostWithTaxes = calculateVMCost + (calculateVMCost * (totalTaxes / 100));
-        const priceWithMarkup = baseCostWithTaxes * (1 + markup / 100);
-        const finalPrice = priceWithMarkup * (1 - contractDiscount / 100);
+    const referralPartnerCommissions = [
+        { minRevenue: 0, maxRevenue: 1000, percentage: 5 },
+        { minRevenue: 1000.01, maxRevenue: 5000, percentage: 7 },
+        { minRevenue: 5000.01, maxRevenue: Infinity, percentage: 10 },
+    ];
 
-        const calculatedMarkupValue = baseCostWithTaxes * (markup / 100);
-        const calculatedCommissionValue = finalPrice * (commissionPercentage / 100);
+    // Cálculo detalhado de custos e margens
+    const {
+        vmFinalPrice,
+        markupValue,
+        commissionValue,
+        estimatedNetMargin,
+        costBreakdown
+    } = useMemo(() => {
+        const C = calculateVMCost;
+        const M = markup / 100;
+        const Comm = commissionPercentage / 100;
+        const T_rev = revenueTaxes / 100;
+        const T_profit = profitTaxes / 100;
+
+        const denominator = 1 - Comm - T_rev;
+        const priceBeforeDiscounts = denominator > 0 ? (C * (1 + M)) / denominator : 0;
+
+        const contractDiscountAmount = priceBeforeDiscounts * (contractDiscount / 100);
+        const priceAfterContractDiscount = priceBeforeDiscounts - contractDiscountAmount;
+
+        const directorDiscountAmount = priceAfterContractDiscount * (appliedDirectorDiscountPercentage / 100);
+        const finalPrice = priceAfterContractDiscount - directorDiscountAmount;
+
+        const calculatedCommissionValue = finalPrice * Comm;
+        const revenueTaxValue = finalPrice * T_rev;
+        
+        const calculatedReferralPartnerCommission = (() => {
+            if (!includeReferralPartner) {
+                return 0;
+            }
+            const monthlyRevenue = finalPrice;
+            for (const tier of referralPartnerCommissions) {
+                if (monthlyRevenue >= tier.minRevenue && monthlyRevenue <= tier.maxRevenue) {
+                    return monthlyRevenue * (tier.percentage / 100);
+                }
+            }
+            return 0;
+        })();
+
+        const grossProfit = finalPrice - C - calculatedCommissionValue - revenueTaxValue - calculatedReferralPartnerCommission;
+        const profitTaxValue = grossProfit > 0 ? grossProfit * T_profit : 0;
+        const netProfit = grossProfit - profitTaxValue;
+        
+        const calculatedNetMargin = finalPrice > 0 ? (netProfit / finalPrice) * 100 : 0;
+        const calculatedMarkupValue = C * M; // This represents the actual markup amount added to cost
 
         return {
-            vmFinalPrice: finalPrice || 0,
-            markupValue: calculatedMarkupValue || 0,
-            commissionValue: calculatedCommissionValue || 0,
+            vmFinalPrice: Math.max(0, finalPrice) || 0,
+            markupValue: Math.max(0, calculatedMarkupValue) || 0,
+            commissionValue: Math.max(0, calculatedCommissionValue) || 0,
+            estimatedNetMargin: calculatedNetMargin || 0,
+            costBreakdown: {
+                baseCost: C,
+                taxAmount: revenueTaxValue + profitTaxValue,
+                totalCostWithTaxes: C + revenueTaxValue + profitTaxValue,
+                markupAmount: calculatedMarkupValue,
+                priceBeforeDiscounts,
+                contractDiscount: {
+                    percentage: contractDiscount,
+                    amount: contractDiscountAmount
+                },
+                directorDiscount: {
+                    percentage: appliedDirectorDiscountPercentage,
+                    amount: directorDiscountAmount
+                },
+                finalPrice,
+                totalCost: C + calculatedCommissionValue,
+                grossProfit,
+                netMargin: calculatedNetMargin,
+                referralPartnerCommission: calculatedReferralPartnerCommission,
+                netProfit,
+                revenueTaxValue,
+                profitTaxValue,
+                commissionValue: calculatedCommissionValue,
+                cost: C,
+                setupFee: setupFee
+            }
         };
-    }, [calculateVMCost, totalTaxes, markup, contractDiscount, commissionPercentage]);
+    }, [calculateVMCost, revenueTaxes, profitTaxes, markup, contractDiscount, commissionPercentage, appliedDirectorDiscountPercentage, includeReferralPartner, setupFee]);
+
+    
 
 
 
@@ -679,7 +893,17 @@ const MaquinasVirtuaisCalculator = () => {
                 ramGb: vmRamGb,
                 storageType: vmStorageType,
                 storageSize: vmStorageSize,
-                operatingSystem: vmOperatingSystem
+                operatingSystem: vmOperatingSystem,
+                contractPeriod: vmContractPeriod,
+                appliedDirectorDiscountPercentage: appliedDirectorDiscountPercentage,
+                applySalespersonDiscount: applySalespersonDiscount,
+                includeReferralPartner: includeReferralPartner,
+                vmBackupSize: vmBackupSize,
+                vmAdditionalIp: vmAdditionalIp,
+                vmSnapshot: vmSnapshot,
+                vmVpnSiteToSite: vmVpnSiteToSite,
+                vmNetworkSpeed: vmNetworkSpeed,
+                vmName: vmName
             }
         };
         setAddedProducts([...addedProducts, newProduct]);
@@ -721,18 +945,103 @@ const MaquinasVirtuaisCalculator = () => {
 
     const createNewProposal = () => {
         setCurrentProposal(null);
-        setClientData({ name: '', email: '', phone: '' });
+        setClientData({ name: '', contact: '', projectName: '', email: '', phone: '' });
         setAccountManagerData({ name: '', email: '', phone: '' });
         setAddedProducts([]);
         setViewMode('client-form');
     };
 
     const editProposal = (proposal: Proposal) => {
+        console.log('VM Calculator - EditProposal - Full proposal object:', proposal);
         setCurrentProposal(proposal);
         setClientData(proposal.client);
         setAccountManagerData(proposal.accountManager);
         setAddedProducts(proposal.products);
+        setSelectedStatus(proposal.status);
+        
+        // Load discount settings from proposal
+        if ((proposal as any).applySalespersonDiscount !== undefined) {
+            console.log('VM Calculator - Setting applySalespersonDiscount:', (proposal as any).applySalespersonDiscount);
+            setApplySalespersonDiscount((proposal as any).applySalespersonDiscount);
+        }
+        if ((proposal as any).appliedDirectorDiscountPercentage !== undefined) {
+            console.log('VM Calculator - Setting appliedDirectorDiscountPercentage:', (proposal as any).appliedDirectorDiscountPercentage);
+            setAppliedDirectorDiscountPercentage((proposal as any).appliedDirectorDiscountPercentage);
+            setDirectorDiscountPercentage((proposal as any).appliedDirectorDiscountPercentage);
+        }
+        
+        // Load VM configuration from first product if available
+        if (proposal.products && proposal.products.length > 0) {
+            const firstProduct = proposal.products[0];
+            console.log('VM Calculator - firstProduct:', firstProduct);
+            console.log('VM Calculator - firstProduct.details:', firstProduct.details);
+            
+            if (firstProduct.details) {
+                if (firstProduct.details.vmName) {
+                    console.log('VM Calculator - Setting vmName:', firstProduct.details.vmName);
+                    setVmName(firstProduct.details.vmName);
+                }
+                if (firstProduct.details.cpuCores) {
+                    console.log('VM Calculator - Setting vmCpuCores:', firstProduct.details.cpuCores);
+                    setVmCpuCores(firstProduct.details.cpuCores);
+                }
+                if (firstProduct.details.ramGb) {
+                    console.log('VM Calculator - Setting vmRamGb:', firstProduct.details.ramGb);
+                    setVmRamGb(firstProduct.details.ramGb);
+                }
+                if (firstProduct.details.storageType) {
+                    console.log('VM Calculator - Setting vmStorageType:', firstProduct.details.storageType);
+                    setVmStorageType(firstProduct.details.storageType);
+                }
+                if (firstProduct.details.storageSize) {
+                    console.log('VM Calculator - Setting vmStorageSize:', firstProduct.details.storageSize);
+                    setVmStorageSize(firstProduct.details.storageSize);
+                }
+                if (firstProduct.details.operatingSystem) {
+                    console.log('VM Calculator - Setting vmOperatingSystem:', firstProduct.details.operatingSystem);
+                    setVmOperatingSystem(firstProduct.details.operatingSystem);
+                }
+                if (firstProduct.details.contractPeriod) {
+                    console.log('VM Calculator - Setting vmContractPeriod:', firstProduct.details.contractPeriod);
+                    setVmContractPeriod(firstProduct.details.contractPeriod);
+                }
+                if (firstProduct.details.vmNetworkSpeed) {
+                    console.log('VM Calculator - Setting vmNetworkSpeed:', firstProduct.details.vmNetworkSpeed);
+                    setVmNetworkSpeed(firstProduct.details.vmNetworkSpeed);
+                }
+                if (firstProduct.details.vmBackupSize !== undefined) {
+                    console.log('VM Calculator - Setting vmBackupSize:', firstProduct.details.vmBackupSize);
+                    setVmBackupSize(firstProduct.details.vmBackupSize);
+                }
+                if (firstProduct.details.vmAdditionalIp !== undefined) {
+                    console.log('VM Calculator - Setting vmAdditionalIp:', firstProduct.details.vmAdditionalIp);
+                    setVmAdditionalIp(firstProduct.details.vmAdditionalIp);
+                }
+                if (firstProduct.details.vmSnapshot !== undefined) {
+                    console.log('VM Calculator - Setting vmSnapshot:', firstProduct.details.vmSnapshot);
+                    setVmSnapshot(firstProduct.details.vmSnapshot);
+                }
+                if (firstProduct.details.vmVpnSiteToSite !== undefined) {
+                    console.log('VM Calculator - Setting vmVpnSiteToSite:', firstProduct.details.vmVpnSiteToSite);
+                    setVmVpnSiteToSite(firstProduct.details.vmVpnSiteToSite);
+                }
+                if (firstProduct.details.includeReferralPartner !== undefined) {
+                    console.log('VM Calculator - Setting includeReferralPartner:', firstProduct.details.includeReferralPartner);
+                    setIncludeReferralPartner(firstProduct.details.includeReferralPartner);
+                }
+            }
+        }
+        
         setViewMode('calculator');
+    };
+
+    const viewProposal = (proposal: Proposal) => {
+        setCurrentProposal(proposal);
+        setClientData(proposal.client);
+        setAccountManagerData(proposal.accountManager);
+        setAddedProducts(proposal.products);
+        setSelectedStatus(proposal.status);
+        setViewMode('proposal-summary');
     };
 
     const deleteProposal = async (proposalId: string) => {
@@ -744,50 +1053,235 @@ const MaquinasVirtuaisCalculator = () => {
         if (window.confirm('Tem certeza que deseja excluir esta proposta?')) {
             try {
                 await deleteDoc(doc(db, 'proposals', proposalId));
-                setProposals(proposals.filter(p => p.id !== proposalId));
+                fetchProposals();
             } catch (error) {
                 console.error('Erro ao excluir proposta:', error);
-                alert('Falha ao excluir a proposta.');
+                alert('Erro ao excluir proposta');
             }
         }
     };
 
+    const handlePrint = () => {
+        // Add print-specific styles
+        const printStyles = `
+            @media print {
+                @page {
+                    size: A4;
+                    margin: 1cm;
+                }
+                
+                body * {
+                    visibility: hidden;
+                }
+                
+                .proposal-view, .proposal-view * {
+                    visibility: visible;
+                }
+                
+                .proposal-view {
+                    position: absolute;
+                    left: 0;
+                    top: 0;
+                    width: 100%;
+                    background: white !important;
+                }
+                
+                .no-print {
+                    display: none !important;
+                }
+                
+                .print\\:block {
+                    display: block !important;
+                }
+                
+                .print\\:hidden {
+                    display: none !important;
+                }
+                
+                .print\\:pt-2 {
+                    padding-top: 0.5rem !important;
+                }
+                
+                .print\\:gap-4 {
+                    gap: 1rem !important;
+                }
+                
+                .print\\:space-y-4 > * + * {
+                    margin-top: 1rem !important;
+                }
+                
+                .print\\:text-sm {
+                    font-size: 0.875rem !important;
+                }
+                
+                table {
+                    page-break-inside: avoid;
+                }
+                
+                .border, .border-t {
+                    border-color: #000 !important;
+                }
+                
+                .text-gray-900 {
+                    color: #000 !important;
+                }
+                
+                .bg-slate-50 {
+                    background-color: #f8fafc !important;
+                }
+            }
+        `;
+        
+        // Create style element
+        const styleElement = document.createElement('style');
+        styleElement.textContent = printStyles;
+        document.head.appendChild(styleElement);
+        
+        // Add proposal-view class to the proposal summary
+        const proposalElement = document.querySelector('.proposal-view');
+        if (proposalElement) {
+            proposalElement.classList.add('print-area');
+        }
+        
+        // Trigger print
+        window.print();
+        
+        // Clean up
+        setTimeout(() => {
+            document.head.removeChild(styleElement);
+            if (proposalElement) {
+                proposalElement.classList.remove('print-area');
+            }
+        }, 1000);
+    };
+
+    const handleTaxRateChange = (taxType: keyof typeof taxRates, value: number) => {
+        const newTaxRates = { ...taxRates, [taxType]: value };
+        setTaxRates(newTaxRates);
+        
+        // Save to localStorage
+        localStorage.setItem('vmTaxRates', JSON.stringify(newTaxRates));
+    };
+
     const handleSaveProposal = async () => {
-        if (!user) {
-            alert('Você precisa estar logado para salvar uma proposta.');
+        if (!currentUser) {
+            toast.error('Você precisa estar logado para salvar uma proposta.');
+            return;
+        }
+        
+        // Validar dados obrigatórios
+        if (!clientData || !clientData.name) {
+            toast.error('Por favor, preencha os dados do cliente antes de salvar.');
+            return;
+        }
+        
+        if (!accountManagerData || !accountManagerData.name) {
+            toast.error('Por favor, preencha os dados do gerente de contas antes de salvar.');
+            return;
+        }
+        
+        if (addedProducts.length === 0) {
+            toast.error('Por favor, adicione pelo menos um produto antes de salvar.');
             return;
         }
 
-        const totalSetup = addedProducts.reduce((acc, product) => acc + product.setup, 0);
-        const totalMonthly = addedProducts.reduce((acc, product) => acc + product.monthly, 0);
-
-        const proposalData = {
-            userId: user.uid,
-            client: clientData,
-            accountManager: accountManagerData,
-            products: addedProducts,
-            totalSetup,
-            totalMonthly,
-            createdAt: serverTimestamp(),
-        };
+        // Apply discounts to totals
+        const baseSetup = addedProducts.reduce((acc, product) => acc + product.setup, 0);
+        const baseMonthly = addedProducts.reduce((acc, product) => acc + product.monthly, 0);
+        
+        const salespersonDiscountMultiplier = applySalespersonDiscount ? 0.95 : 1;
+        const directorDiscountMultiplier = 1 - (appliedDirectorDiscountPercentage / 100);
+        
+        const totalSetup = baseSetup * salespersonDiscountMultiplier * directorDiscountMultiplier;
+        const totalMonthly = baseMonthly * salespersonDiscountMultiplier * directorDiscountMultiplier;
 
         try {
             if (currentProposal) {
-                // Atualizar proposta existente
-                const proposalRef = doc(db, 'proposals', currentProposal.id);
-                await updateDoc(proposalRef, proposalData);
-                alert('Proposta atualizada com sucesso!');
+                // Criar uma nova versão da proposta existente
+                const baseId = currentProposal.baseId || currentProposal.id.split('_v')[0];
+                const proposalsCol = collection(db, 'proposals');
+                const q = query(proposalsCol, where('baseId', '==', baseId)); // Query by baseId
+                const querySnapshot = await getDocs(q);
+                
+                const newVersion = querySnapshot.size + 1;
+                const newId = `${baseId}_v${newVersion}`; // Document ID includes version
+
+                const proposalData = {
+                    userId: currentUser.uid,
+                    client: clientData,
+                    accountManager: accountManagerData,
+                    products: addedProducts,
+                    totalSetup,
+                    totalMonthly,
+                    createdAt: serverTimestamp(),
+                    baseId,
+                    version: newVersion,
+                    status: selectedStatus || 'Aguardando Aprovação do Cliente',
+                    applySalespersonDiscount: applySalespersonDiscount,
+                    appliedDirectorDiscountPercentage: appliedDirectorDiscountPercentage,
+                    discountedTotalSetup: totalSetup,
+                    discountedTotalMonthly: totalMonthly,
+                    originalTotalSetup: baseSetup,
+                    originalTotalMonthly: baseMonthly
+                };
+
+                const proposalRef = doc(db, 'proposals', newId); // Use the newId as document ID
+                await setDoc(proposalRef, proposalData);
+                alert('Nova versão da proposta salva com sucesso!');
+                setCurrentProposal({ ...proposalData, id: newId, createdAt: new Date().toISOString() });
+
             } else {
                 // Criar nova proposta
-                const docRef = await addDoc(collection(db, 'proposals'), proposalData);
+                const year = new Date().getFullYear();
+                const prefix = `Prop_MV_`;
+                
+                const proposalsCol = collection(db, 'proposals');
+                // Query for existing baseIds to determine the next number
+                const q = query(proposalsCol, where('baseId', '>=', prefix), where('baseId', '<', prefix + 'z'));
+                const querySnapshot = await getDocs(q);
+                
+                let lastNumber = 0;
+                querySnapshot.forEach(doc => {
+                    const baseIdFromDoc = doc.data().baseId; // Get baseId from document data
+                    if (baseIdFromDoc && baseIdFromDoc.startsWith(prefix)) {
+                        const numPart = baseIdFromDoc.replace(prefix, '');
+                        const num = parseInt(numPart, 10);
+                        if (!isNaN(num) && num > lastNumber) {
+                            lastNumber = num;
+                        }
+                    }
+                });
+
+                const newNumber = lastNumber + 1;
+                const paddedNumber = newNumber.toString().padStart(4, '0');
+                const newBaseId = `${prefix}${paddedNumber}`; // Base ID without version or year
+
+                const proposalData = {
+                    userId: currentUser.uid,
+                    client: clientData,
+                    accountManager: accountManagerData,
+                    products: addedProducts,
+                    totalSetup,
+                    totalMonthly,
+                    createdAt: serverTimestamp(),
+                    baseId: newBaseId, // Save the baseId
+                    version: 1,
+                    status: selectedStatus || 'Aguardando Aprovação do Cliente',
+                    applySalespersonDiscount: applySalespersonDiscount,
+                    appliedDirectorDiscountPercentage: appliedDirectorDiscountPercentage,
+                    discountedTotalSetup: totalSetup,
+                    discountedTotalMonthly: totalMonthly,
+                    originalTotalSetup: baseSetup,
+                    originalTotalMonthly: baseMonthly
+                };
+
+                const proposalRef = doc(db, 'proposals', `${newBaseId}_v1`); // Document ID includes version
+                await setDoc(proposalRef, proposalData);
+                
                 alert('Proposta salva com sucesso!');
-                setCurrentProposal({ ...proposalData, id: docRef.id, createdAt: new Date().toISOString() });
+                setCurrentProposal({ ...proposalData, id: `${newBaseId}_v1`, createdAt: new Date().toISOString() });
             }
-            // Atualizar a lista de propostas
-            const q = user.role === 'admin' ? query(collection(db, 'proposals')) : query(collection(db, 'proposals'), where('userId', '==', user.uid));
-            const querySnapshot = await getDocs(q);
-            const proposalsData = querySnapshot.docs.map(doc => ({ ...doc.data(), id: doc.id } as Proposal));
-            setProposals(proposalsData);
+            fetchProposals();
             setViewMode('search');
         } catch (error) {
             console.error('Erro ao salvar proposta:', error);
@@ -795,12 +1289,113 @@ const MaquinasVirtuaisCalculator = () => {
         }
     };
 
+    // Tela de resumo da proposta (visualização / impressão)
+    if (viewMode === 'proposal-summary' && currentProposal) {
+        return (
+            <div className="p-4 md:p-8">
+                <Card className="bg-white border-gray-300 text-black print:shadow-none proposal-view">
+                    <CardHeader className="print:pb-2">
+                        <div className="flex justify-between items-start mb-4 print:mb-2">
+                            <div>
+                                <h1 className="text-2xl font-bold text-gray-900">Proposta Comercial</h1>
+                                <p className="text-gray-600">Máquinas Virtuais</p>
+                            </div>
+                            <div className="flex gap-2 no-print">
+                                <Button variant="outline" onClick={() => setViewMode('search')}>
+                                    <ArrowLeft className="h-4 w-4 mr-2" />Voltar
+                                </Button>
+                                <Button onClick={handlePrint} className="bg-blue-600 hover:bg-blue-700">
+                                    <Download className="h-4 w-4 mr-2" />Imprimir PDF
+                                </Button>
+                            </div>
+                        </div>
+                    </CardHeader>
+                    <CardContent className="space-y-6 print:space-y-4">
+                        {/* Dados do Cliente e Gerente */}
+                        <div className="grid grid-cols-1 md:grid-cols-2 gap-6 print:gap-4">
+                            <div>
+                                <h3 className="text-lg font-semibold text-gray-900 mb-3">Dados do Cliente</h3>
+                                <div className="space-y-2 text-sm">
+                                    <p><strong>Nome:</strong> {currentProposal.client?.name}</p>
+                                    <p><strong>Projeto:</strong> {currentProposal.client?.projectName}</p>
+                                    <p><strong>Email:</strong> {currentProposal.client?.email}</p>
+                                    <p><strong>Telefone:</strong> {currentProposal.client?.phone}</p>
+                                    <p><strong>Contato:</strong> {currentProposal.client?.contact}</p>
+                                </div>
+                            </div>
+                            <div>
+                                <h3 className="text-lg font-semibold text-gray-900 mb-3">Gerente de Contas</h3>
+                                <div className="space-y-2 text-sm">
+                                    <p><strong>Nome:</strong> {currentProposal.accountManager?.name}</p>
+                                    <p><strong>Email:</strong> {currentProposal.accountManager?.email}</p>
+                                    <p><strong>Telefone:</strong> {currentProposal.accountManager?.phone}</p>
+                                </div>
+                            </div>
+                        </div>
+
+                        {/* Produtos e Serviços */}
+                        <div>
+                            <h3 className="text-lg font-semibold text-gray-900 mb-3">Produtos e Serviços</h3>
+                            <Table>
+                                <TableHeader>
+                                    <TableRow>
+                                        <TableHead className="text-gray-900">Descrição</TableHead>
+                                        <TableHead className="text-gray-900">Setup</TableHead>
+                                        <TableHead className="text-gray-900">Mensal</TableHead>
+                                    </TableRow>
+                                </TableHeader>
+                                <TableBody>
+                                    {(currentProposal.products ?? []).map((product, index) => (
+                                        <TableRow key={index}>
+                                            <TableCell>{product.description}</TableCell>
+                                            <TableCell>{formatCurrency(product.setup)}</TableCell>
+                                            <TableCell>{formatCurrency(product.monthly)}</TableCell>
+                                        </TableRow>
+                                    ))}
+                                </TableBody>
+                            </Table>
+                        </div>
+
+                        {/* Resumo Financeiro */}
+                        <div className="border-t pt-4 print:pt-2">
+                            <h3 className="text-lg font-semibold text-gray-900 mb-3">Resumo Financeiro</h3>
+                            <div className="grid grid-cols-1 md:grid-cols-2 gap-4 text-sm">
+                                <div>
+                                    <p><strong>Total Setup:</strong> {formatCurrency(currentProposal.totalSetup)}</p>
+                                    <p><strong>Total Mensal:</strong> {formatCurrency(currentProposal.totalMonthly)}</p>
+                                </div>
+                                <div>
+                                    <p><strong>Data da Proposta:</strong> {currentProposal.createdAt ? (
+                                        (typeof currentProposal.createdAt === 'object' && 'toDate' in currentProposal.createdAt)
+                                            ? new Date(currentProposal.createdAt.toDate()).toLocaleDateString('pt-BR')
+                                            : (isNaN(new Date(currentProposal.createdAt).getTime()) ? 'N/A' : new Date(currentProposal.createdAt).toLocaleDateString('pt-BR'))
+                                    ) : 'N/A'}</p>
+                                    <p><strong>ID da Proposta:</strong> {currentProposal.id}</p>
+                                    <p><strong>Versão:</strong> {currentProposal.version}</p>
+                                    <p><strong>Status:</strong> {currentProposal.status}</p>
+                                </div>
+                            </div>
+                        </div>
+                    </CardContent>
+                </Card>
+            </div>
+        );
+    }
+
     return (
         <>
             <div className="p-4 md:p-8 print-hide">
                 {viewMode === 'search' ? (
                     <Card className="bg-slate-900/80 border-slate-800 text-white">
                         <CardHeader>
+                            <Button 
+                                variant="outline" 
+                                onClick={() => setViewMode('calculator')}
+                                className="flex items-center mb-4 border-slate-600 text-slate-300 hover:bg-slate-700"
+                            >
+                                <ArrowLeft className="h-4 w-4 mr-2" />
+                                Voltar
+                            </Button>
                             <CardTitle>Buscar Propostas</CardTitle>
                             <CardDescription>Encontre propostas existentes ou crie uma nova.</CardDescription>
                         </CardHeader>
@@ -817,25 +1412,67 @@ const MaquinasVirtuaisCalculator = () => {
                                     <PlusCircle className="mr-2 h-4 w-4" /> Nova Proposta
                                 </Button>
                             </div>
-                            <div className="space-y-4">
-                                {proposals
-                                    .filter(p => p.client.name.toLowerCase().includes(searchTerm.toLowerCase()))
-                                    .map((p: Proposal) => (
-                                        <div key={p.id} className="flex justify-between items-center p-3 bg-slate-800/50 rounded-lg">
-                                            <div>
-                                                <p className="font-semibold">{p.client.name}</p>
-                                                <p className="text-sm text-slate-400">Total: {formatCurrency(p.totalMonthly)}/mês + {formatCurrency(p.totalSetup)} setup</p>
-                                            </div>
-                                            <div className="flex items-center gap-2">
-                                                <Button variant="outline" size="sm" onClick={() => editProposal(p)}>
-                                                    <FilePenLine className="mr-2 h-4 w-4" /> Editar
-                                                </Button>
-                                                <Button variant="destructive" size="sm" onClick={() => deleteProposal(p.id)}>
-                                                    <Trash2 className="mr-2 h-4 w-4" /> Excluir
-                                                </Button>
-                                            </div>
-                                        </div>
-                                    ))}
+                            <div className="overflow-x-auto">
+                                <Table>
+                                    <TableHeader>
+                                        <TableRow className="border-slate-700">
+                                            <TableHead className="text-white">ID</TableHead>
+                                            <TableHead className="text-white">Cliente</TableHead>
+                                            <TableHead className="text-white">Data</TableHead>
+                                            <TableHead className="text-white">Total Mensal</TableHead>
+                                            <TableHead className="text-white">Ações</TableHead>
+                                        </TableRow>
+                                    </TableHeader>
+                                    <TableBody>
+                                        {(filteredProposals ?? []).length === 0 ? (
+                                            <TableRow key="no-proposals-found">
+                                                <TableCell colSpan={5} className="text-center py-8 text-slate-400">
+                                                    No proposal found. Click on "New Proposal" to start.
+                                                </TableCell>
+                                            </TableRow>
+                                        ) : (
+                                            filteredProposals.map((p: Proposal) => (
+                                                <TableRow key={p.id} className="border-slate-800">
+                                                    <TableCell>{p.id}</TableCell>
+                                                    <TableCell>{p.client.name} (v{p.version})</TableCell>
+                                                    <TableCell>{p.createdAt ? (
+                                                        (typeof p.createdAt === 'object' && 'toDate' in p.createdAt)
+                                                            ? new Date(p.createdAt.toDate()).toLocaleDateString('pt-BR')
+                                                            : (isNaN(new Date(p.createdAt).getTime()) ? 'N/A' : new Date(p.createdAt).toLocaleDateString('pt-BR'))
+                                                    ) : 'N/A'}</TableCell>
+                                                    <TableCell>{formatCurrency(p.totalMonthly)}</TableCell>
+                                                    <TableCell>
+                                                        <div className="flex gap-2">
+                                                            <Button
+                                                                variant="outline"
+                                                                size="sm"
+                                                                className="border-slate-600 text-slate-300 hover:bg-slate-700"
+                                                                onClick={() => viewProposal(p)}
+                                                            >
+                                                                <FilePenLine className="h-4 w-4 mr-2" /> Visualizar
+                                                            </Button>
+                                                            <Button
+                                                                variant="outline"
+                                                                size="sm"
+                                                                className="border-blue-600 text-blue-300 hover:bg-blue-700"
+                                                                onClick={() => editProposal(p)}
+                                                            >
+                                                                <Edit className="h-4 w-4 mr-2" /> Editar
+                                                            </Button>
+                                                            <Button
+                                                                variant="destructive"
+                                                                size="sm"
+                                                                onClick={() => deleteProposal(p.id)}
+                                                            >
+                                                                <Trash2 className="h-4 w-4 mr-2" /> Excluir
+                                                            </Button>
+                                                        </div>
+                                                    </TableCell>
+                                                </TableRow>
+                                            ))
+                                        )}
+                                    </TableBody>
+                                </Table>
                             </div>
                         </CardContent>
                     </Card>
@@ -847,13 +1484,24 @@ const MaquinasVirtuaisCalculator = () => {
                                     <h1 className="text-3xl font-bold text-white">Calculadora de Máquinas Virtuais</h1>
                                     <p className="text-slate-400 mt-2">Configure e calcule os custos para VMs na nuvem</p>
                                 </div>
-                                <Button
-                                    variant="outline"
-                                    onClick={() => setViewMode('search')}
-                                    className="border-slate-600 text-slate-300 hover:bg-slate-700"
-                                >
-                                    ← Voltar para Buscar
-                                </Button>
+                                <div className="flex gap-2">
+                                    <Button
+                                        variant="outline"
+                                        onClick={() => setViewMode('search')}
+                                        className="border-slate-600 text-slate-300 hover:bg-slate-700"
+                                    >
+                                        ← Voltar para Buscar
+                                    </Button>
+                                    {onBackToDashboard && (
+                                        <Button
+                                            variant="outline"
+                                            onClick={onBackToDashboard}
+                                            className="border-slate-600 text-slate-300 hover:bg-slate-700"
+                                        >
+                                            ← Dashboard
+                                        </Button>
+                                    )}
+                                </div>
                             </div>
                             {viewMode === 'client-form' || showClientForm ? (
                                 <ClientManagerForm
@@ -882,11 +1530,21 @@ const MaquinasVirtuaisCalculator = () => {
                             )}
                         </div>
 
+                        {viewMode === 'calculator' && (
+                        <>
                         <div>
                             <Tabs value={activeTab} onValueChange={setActiveTab} className="w-full">
-                                <TabsList className="grid w-full grid-cols-3 bg-slate-800">
+                                <TabsList className={`grid w-full ${currentUser?.role === 'admin' ? 'grid-cols-5' : 'grid-cols-2'} bg-slate-800`}>
                                     <TabsTrigger value="calculator">Calculadora VM</TabsTrigger>
-                                    <TabsTrigger value="list-price">Tabela de Preços VM/Configurações</TabsTrigger>
+                                    {currentUser?.role === 'admin' && (
+                                        <TabsTrigger value="list-price">Tabela de Preços VM/Configurações</TabsTrigger>
+                                    )}
+                                    {currentUser?.role === 'admin' && (
+                                        <TabsTrigger value="commissions-table">Tabela Comissões</TabsTrigger>
+                                    )}
+                                    {currentUser?.role === 'admin' && (
+                                        <TabsTrigger value="dre">DRE</TabsTrigger>
+                                    )}
                                     <TabsTrigger value="proposal">Resumo da Proposta</TabsTrigger>
                                 </TabsList>
                                 <TabsContent value="calculator">
@@ -1111,6 +1769,27 @@ const MaquinasVirtuaisCalculator = () => {
                                             </CardContent>
                                         </Card>
 
+                                        {/* Incluir Parceiro Indicador */}
+                                        <Card className="bg-slate-900/80 border-slate-800 text-white">
+                                            <CardHeader>
+                                                <CardTitle className="flex items-center gap-2">
+                                                    <User className="h-5 w-5" />
+                                                    <span className="text-cyan-400">Parceiro Indicador</span>
+                                                </CardTitle>
+                                            </CardHeader>
+                                            <CardContent>
+                                                <div className="flex items-center space-x-2">
+                                                    <Checkbox
+                                                        id="includeReferralPartner"
+                                                        checked={includeReferralPartner}
+                                                        onCheckedChange={(checked) => setIncludeReferralPartner(Boolean(checked))}
+                                                        className="border-cyan-400"
+                                                    />
+                                                    <Label htmlFor="includeReferralPartner" className="text-white">Incluir Parceiro Indicador</Label>
+                                                </div>
+                                            </CardContent>
+                                        </Card>
+
                                         {/* Resultado do Cálculo da VM */}
                                         <Card className="bg-slate-900/80 border-slate-800 text-white">
                                             <CardHeader>
@@ -1152,13 +1831,16 @@ const MaquinasVirtuaisCalculator = () => {
                                                     <div className="text-lg font-bold mb-2">Cálculo de Preços:</div>
                                                     <div className="space-y-2">
                                                         <div className="flex justify-between"><span>Custo Base:</span> <span>{formatCurrency(calculateVMCost)}</span></div>
-                                                        <div className="flex justify-between"><span>Impostos ({totalTaxes.toFixed(2)}%):</span> <span>{formatCurrency(calculateVMCost * (totalTaxes / 100))}</span></div>
-                                                        <div className="flex justify-between"><span>Lucro (Margem de {estimatedNetMargin.toFixed(2)}%):</span> <span>{formatCurrency((calculateVMCost + calculateVMCost * (totalTaxes / 100)) * (markup / 100))}</span></div>
+                                                        <div className="flex justify-between"><span>Impostos:</span> <span>{formatCurrency(costBreakdown.taxAmount)}</span></div>
+                                                        <div className="flex justify-between"><span>Lucro (Markup de {markup}%):</span> <span>{formatCurrency(costBreakdown.markupAmount)}</span></div>
                                                         {contractDiscount > 0 && (
-                                                            <div className="flex justify-between text-orange-400"><span>Desconto Contrato ({contractDiscount}%):</span> <span>-{formatCurrency(((calculateVMCost + calculateVMCost * (totalTaxes / 100)) * (1 + markup / 100)) * (contractDiscount / 100))}</span></div>
+                                                            <div className="flex justify-between text-orange-400"><span>Desconto Contrato ({contractDiscount}%):</span> <span>-{formatCurrency(costBreakdown.contractDiscount.amount)}</span></div>
                                                         )}
                                                         <div className="flex justify-between"><span>Taxa de Setup:</span> <span>R$ {setupFee.toFixed(2)}</span></div>
                                                         <div className="flex justify-between text-yellow-400"><span>Comissão ({commissionPercentage}%):</span> <span>{formatCurrency(vmFinalPrice * (commissionPercentage / 100))}</span></div>
+                                                        {includeReferralPartner && (
+                                                            <div className="flex justify-between text-yellow-400"><span>Comissão Parceiro Indicador:</span> <span>{formatCurrency(costBreakdown.referralPartnerCommission)}</span></div>
+                                                        )}
                                                         <Separator className="bg-slate-700 my-2" />
                                                         <div className="flex justify-between text-green-400 font-bold text-lg">
                                                             <span>Total Mensal:</span> 
@@ -1170,6 +1852,29 @@ const MaquinasVirtuaisCalculator = () => {
                                                             </div>
                                                         )}
                                                     </div>
+                                                    {currentUser?.role === 'diretor' && (
+                                                        <div className="space-y-2 mt-4">
+                                                            <Label htmlFor="director-discount">Desconto Diretor (%)</Label>
+                                                            <div className="flex items-center space-x-2">
+                                                                <Input
+                                                                    id="director-discount"
+                                                                    type="number"
+                                                                    value={directorDiscountPercentage}
+                                                                    onChange={(e) => setDirectorDiscountPercentage(Number(e.target.value))}
+                                                                    placeholder="0-100"
+                                                                    min="0"
+                                                                    max="100"
+                                                                    className="bg-slate-800 border-slate-700 text-white"
+                                                                />
+                                                                <Button
+                                                                    onClick={() => setAppliedDirectorDiscountPercentage(directorDiscountPercentage)}
+                                                                    className="bg-blue-600 hover:bg-blue-700"
+                                                                >
+                                                                    Aplicar
+                                                                </Button>
+                                                            </div>
+                                                        </div>
+                                                    )}
                                                     <div className="space-y-2 mt-4">
                                                         <Button 
                                                             className="w-full bg-green-600 hover:bg-green-700"
@@ -1189,6 +1894,250 @@ const MaquinasVirtuaisCalculator = () => {
                                                     </div>
                                                 </div>
                                             </CardFooter>
+                                        </Card>
+                                    </div>
+                                </TabsContent>
+
+                                <TabsContent value="commissions-table">
+                                    <div className="space-y-6 mt-6">
+                                        <Card className="bg-slate-900/80 border-slate-800 text-white">
+                                            <CardHeader>
+                                                <CardTitle className="flex items-center">
+                                                    <div className="w-4 h-4 bg-yellow-500 mr-2"></div>
+                                                    Tabela de Comissões - VM
+                                                </CardTitle>
+                                            </CardHeader>
+                                            <CardContent>
+                                                <VMCommissionsSection />
+                                            </CardContent>
+                                        </Card>
+                                    </div>
+                                </TabsContent>
+                                <TabsContent value="dre">
+                                    <div className="space-y-6 mt-6">
+                                        {/* Análise Financeira */}
+                                        <Card className="bg-slate-900/80 border-slate-800 text-white">
+                                            <CardHeader>
+                                                <CardTitle className="flex items-center">
+                                                    <div className="w-4 h-4 bg-green-500 mr-2"></div>
+                                                    Análise Financeira
+                                                </CardTitle>
+                                                <CardDescription>Resumo dos cálculos financeiros</CardDescription>
+                                            </CardHeader>
+                                            <CardContent>
+                                                <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
+                                                    <div className="space-y-2">
+                                                        <div className="flex justify-between">
+                                                            <span>Receita Bruta Mensal:</span>
+                                                            <span className="text-green-400">{formatCurrency(costBreakdown.finalPrice)}</span>
+                                                        </div>
+                                                        <div className="flex justify-between">
+                                                            <span>Receita Total do Contrato (12m):</span>
+                                                            <span className="text-green-400">{formatCurrency(costBreakdown.finalPrice * 12)}</span>
+                                                        </div>
+                                                        <div className="flex justify-between">
+                                                            <span>Taxa de Setup:</span>
+                                                            <span className="text-green-400">{formatCurrency(costBreakdown.setupFee)}</span>
+                                                        </div>
+                                                    </div>
+                                                    <div className="space-y-2">
+                                                        <div className="flex justify-between">
+                                                            <span>Receita Líquida Total:</span>
+                                                            <span className={costBreakdown.netProfit >= 0 ? "text-green-400" : "text-red-400"}>
+                                                                {formatCurrency(costBreakdown.netProfit * 12)}
+                                                            </span>
+                                                        </div>
+                                                        <div className="flex justify-between">
+                                                            <span>Receita Líquida Mensal Média:</span>
+                                                            <span className={costBreakdown.netProfit >= 0 ? "text-green-400" : "text-red-400"}>
+                                                                {formatCurrency(costBreakdown.netProfit)}
+                                                            </span>
+                                                        </div>
+                                                        <div className="flex justify-between">
+                                                            <span>Margem Líquida:</span>
+                                                            <span className={costBreakdown.netMargin >= 0 ? "text-green-400" : "text-red-400"}>
+                                                                {costBreakdown.netMargin.toFixed(2)}%
+                                                            </span>
+                                                        </div>
+                                                    </div>
+                                                </div>
+                                            </CardContent>
+                                        </Card>
+
+                                        {/* DRE - Demonstrativo de Resultado do Exercício */}
+                                        <Card className="bg-slate-900/80 border-slate-800 text-white">
+                                            <CardHeader>
+                                                <CardTitle className="flex items-center">
+                                                    <div className="w-4 h-4 bg-blue-500 mr-2"></div>
+                                                    DRE - Demonstrativo de Resultado do Exercício
+                                                </CardTitle>
+                                                <CardDescription>DRE - Período: 12 Meses</CardDescription>
+                                            </CardHeader>
+                                            <CardContent>
+                                                <Table>
+                                                    <TableHeader>
+                                                        <TableRow className="border-slate-700">
+                                                            <TableHead className="text-white">Descrição</TableHead>
+                                                            <TableHead className="text-right text-white">Valor Mensal</TableHead>
+                                                        </TableRow>
+                                                    </TableHeader>
+                                                    <TableBody>
+                                                        <TableRow className="border-slate-800 bg-green-900/30">
+                                                            <TableCell className="text-white font-semibold">Receita Mensal</TableCell>
+                                                            <TableCell className="text-right text-white">{formatCurrency(costBreakdown.finalPrice)}</TableCell>
+                                                        </TableRow>
+                                                        <TableRow className="border-slate-800">
+                                                            <TableCell className="text-white">Taxa Setup</TableCell>
+                                                            <TableCell className="text-right text-white">{formatCurrency(costBreakdown.setupFee)}</TableCell>
+                                                        </TableRow>
+                                                        <TableRow className="border-slate-800 bg-red-900/30">
+                                                            <TableCell className="text-white font-semibold">(-) Custos Diretos</TableCell>
+                                                            <TableCell className="text-right text-white"></TableCell>
+                                                        </TableRow>
+                                                        <TableRow className="border-slate-800">
+                                                            <TableCell className="text-white">Custo da VM</TableCell>
+                                                            <TableCell className="text-right text-white">{formatCurrency(costBreakdown.cost)}</TableCell>
+                                                        </TableRow>
+                                                        <TableRow className="border-slate-800">
+                                                            <TableCell className="text-white">Comissão Vendedor</TableCell>
+                                                            <TableCell className="text-right text-white">{formatCurrency(costBreakdown.commissionValue)}</TableCell>
+                                                        </TableRow>
+                                                        {costBreakdown.referralPartnerCommission > 0 && (
+                                                            <TableRow className="border-slate-800">
+                                                                <TableCell className="text-white">Comissão Parceiro</TableCell>
+                                                                <TableCell className="text-right text-white">{formatCurrency(costBreakdown.referralPartnerCommission)}</TableCell>
+                                                            </TableRow>
+                                                        )}
+                                                        <TableRow className="border-slate-800 bg-red-900/30">
+                                                            <TableCell className="text-white font-semibold">(-) Impostos sobre Receita</TableCell>
+                                                            <TableCell className="text-right text-white">{formatCurrency(costBreakdown.revenueTaxValue)}</TableCell>
+                                                        </TableRow>
+                                                        <TableRow className="border-slate-800">
+                                                            <TableCell className="text-white">PIS ({taxRates.pis.toFixed(2)}%)</TableCell>
+                                                            <TableCell className="text-right text-white">{formatCurrency(costBreakdown.finalPrice * (taxRates.pis / 100))}</TableCell>
+                                                        </TableRow>
+                                                        <TableRow className="border-slate-800">
+                                                            <TableCell className="text-white">Cofins ({taxRates.cofins.toFixed(2)}%)</TableCell>
+                                                            <TableCell className="text-right text-white">{formatCurrency(costBreakdown.finalPrice * (taxRates.cofins / 100))}</TableCell>
+                                                        </TableRow>
+                                                        <TableRow className="border-slate-800">
+                                                            <TableCell className="text-white">CSLL ({taxRates.csll.toFixed(2)}%)</TableCell>
+                                                            <TableCell className="text-right text-white">{formatCurrency(costBreakdown.finalPrice * (taxRates.csll / 100))}</TableCell>
+                                                        </TableRow>
+                                                        <TableRow className="border-slate-800">
+                                                            <TableCell className="text-white">IRPJ ({taxRates.irpj.toFixed(2)}%)</TableCell>
+                                                            <TableCell className="text-right text-white">{formatCurrency(costBreakdown.finalPrice * (taxRates.irpj / 100))}</TableCell>
+                                                        </TableRow>
+                                                        <TableRow className="border-slate-800 bg-blue-900/30">
+                                                            <TableCell className="text-white font-semibold">Lucro Bruto</TableCell>
+                                                            <TableCell className="text-right text-white">{formatCurrency(costBreakdown.grossProfit)}</TableCell>
+                                                        </TableRow>
+                                                        <TableRow className="border-slate-800 bg-red-900/30">
+                                                            <TableCell className="text-white font-semibold">(-) Impostos sobre Lucro</TableCell>
+                                                            <TableCell className="text-right text-white">{formatCurrency(costBreakdown.profitTaxValue)}</TableCell>
+                                                        </TableRow>
+                                                        <TableRow className="border-slate-800 bg-green-900/50">
+                                                            <TableCell className="text-white font-bold">LUCRO LÍQUIDO</TableCell>
+                                                            <TableCell className={`text-right font-bold ${costBreakdown.netProfit >= 0 ? 'text-green-400' : 'text-red-400'}`}>
+                                                                {formatCurrency(costBreakdown.netProfit)}
+                                                            </TableCell>
+                                                        </TableRow>
+                                                        <TableRow className="border-slate-800">
+                                                            <TableCell className="text-white font-semibold">Balance</TableCell>
+                                                            <TableCell className={`text-right font-semibold ${costBreakdown.netProfit >= 0 ? 'text-green-400' : 'text-red-400'}`}>
+                                                                {formatCurrency(costBreakdown.netProfit)}
+                                                            </TableCell>
+                                                        </TableRow>
+                                                        <TableRow className="border-slate-800">
+                                                            <TableCell className="text-white font-semibold">Rentabilidade %</TableCell>
+                                                            <TableCell className={`text-right font-semibold ${(costBreakdown.netProfit / costBreakdown.finalPrice * 100) >= 0 ? 'text-green-400' : 'text-red-400'}`}>
+                                                                {((costBreakdown.netProfit / costBreakdown.finalPrice) * 100).toFixed(2)}%
+                                                            </TableCell>
+                                                        </TableRow>
+                                                        <TableRow className="border-slate-800">
+                                                            <TableCell className="text-white font-semibold">Lucratividade</TableCell>
+                                                            <TableCell className={`text-right font-semibold ${(costBreakdown.netProfit / costBreakdown.finalPrice * 100) >= 0 ? 'text-green-400' : 'text-red-400'}`}>
+                                                                {((costBreakdown.netProfit / costBreakdown.finalPrice) * 100).toFixed(2)}%
+                                                            </TableCell>
+                                                        </TableRow>
+                                                    </TableBody>
+                                                </Table>
+                                            </CardContent>
+                                        </Card>
+
+                                        {/* Tabela de Impostos Editável */}
+                                        <Card className="bg-slate-900/80 border-slate-800 text-white">
+                                            <CardHeader>
+                                                <div className="flex justify-between items-center">
+                                                    <div>
+                                                        <CardTitle className="flex items-center">
+                                                            <div className="w-4 h-4 bg-yellow-500 mr-2"></div>
+                                                            Tabela de Impostos
+                                                        </CardTitle>
+                                                        <CardDescription>Configure as alíquotas de impostos</CardDescription>
+                                                    </div>
+                                                    <Button
+                                                        variant="outline"
+                                                        size="sm"
+                                                        onClick={() => setIsEditingTaxes(!isEditingTaxes)}
+                                                        className="border-slate-600 text-slate-300 hover:bg-slate-700"
+                                                    >
+                                                        {isEditingTaxes ? 'Salvar' : 'Editar'}
+                                                    </Button>
+                                                </div>
+                                            </CardHeader>
+                                            <CardContent>
+                                                <div className="grid grid-cols-2 md:grid-cols-4 gap-4">
+                                                    <div className="space-y-2">
+                                                        <Label htmlFor="pis-rate">PIS (%)</Label>
+                                                        <Input
+                                                            id="pis-rate"
+                                                            type="number"
+                                                            step="0.01"
+                                                            value={taxRates.pis.toFixed(2)}
+                                                            onChange={(e) => handleTaxRateChange('pis', parseFloat(e.target.value) || 0)}
+                                                            disabled={!isEditingTaxes}
+                                                            className="bg-slate-800 border-slate-700"
+                                                        />
+                                                    </div>
+                                                    <div className="space-y-2">
+                                                        <Label htmlFor="cofins-rate">Cofins (%)</Label>
+                                                        <Input
+                                                            id="cofins-rate"
+                                                            type="number"
+                                                            step="0.01"
+                                                            value={taxRates.cofins.toFixed(2)}
+                                                            onChange={(e) => handleTaxRateChange('cofins', parseFloat(e.target.value) || 0)}
+                                                            disabled={!isEditingTaxes}
+                                                            className="bg-slate-800 border-slate-700"
+                                                        />
+                                                    </div>
+                                                    <div className="space-y-2">
+                                                        <Label htmlFor="csll-rate">CSLL (%)</Label>
+                                                        <Input
+                                                            id="csll-rate"
+                                                            type="number"
+                                                            step="0.01"
+                                                            value={taxRates.csll.toFixed(2)}
+                                                            onChange={(e) => handleTaxRateChange('csll', parseFloat(e.target.value) || 0)}
+                                                            disabled={!isEditingTaxes}
+                                                            className="bg-slate-800 border-slate-700"
+                                                        />
+                                                    </div>
+                                                    <div className="space-y-2">
+                                                        <Label htmlFor="irpj-rate">IRPJ (%)</Label>
+                                                        <Input
+                                                            id="irpj-rate"
+                                                            type="number"
+                                                            step="0.01"
+                                                            value={taxRates.irpj.toFixed(2)}
+                                                            onChange={(e) => handleTaxRateChange('irpj', parseFloat(e.target.value) || 0)}
+                                                            disabled={!isEditingTaxes}
+                                                            className="bg-slate-800 border-slate-700"
+                                                        />
+                                                    </div>
+                                                </div>
+                                            </CardContent>
                                         </Card>
                                     </div>
                                 </TabsContent>
@@ -1260,7 +2209,7 @@ const MaquinasVirtuaisCalculator = () => {
                                                     </div>
                                                 </div>
                                                 <div className="mt-4 text-center text-cyan-400 text-lg font-semibold">
-                                                    Total de Impostos do Regime Selecionado: {totalTaxes.toFixed(2).replace('.', ',')}%
+                                                    Total de Impostos do Regime Selecionado: {(revenueTaxes + profitTaxes).toFixed(2).replace('.', ',')}%
                                                 </div>
                                                 <p className="text-sm text-slate-400 mt-2">
                                                     Edite os impostos de cada regime tributário. Os valores são percentuais e aceitam até 2 casas decimais.
@@ -1275,7 +2224,7 @@ const MaquinasVirtuaisCalculator = () => {
                                                     <CardTitle className="text-cyan-400">Markup e Margem Líquida</CardTitle>
                                                 </CardHeader>
                                                 <CardContent>
-                                                    <div className="grid grid-cols-1 md:grid-cols-3 gap-4 mb-4">
+                                                    <div className="grid grid-cols-1 md:grid-cols-2 gap-4 mb-4">
                                                         <div>
                                                             <Label htmlFor="markup-cost">Markup (%)</Label>
                                                             <Input 
@@ -1287,21 +2236,11 @@ const MaquinasVirtuaisCalculator = () => {
                                                             />
                                                         </div>
                                                         <div>
-                                                            <Label htmlFor="commission-percentage">Comissão (%)</Label>
-                                                            <Input 
-                                                                id="commission-percentage"
-                                                                type="number" 
-                                                                value={commissionPercentage}
-                                                                onChange={(e) => setCommissionPercentage(parseFloat(e.target.value) || 0)}
-                                                                className="bg-slate-800 border-slate-700" 
-                                                            />
-                                                        </div>
-                                                        <div>
                                                             <Label htmlFor="estimated-net-margin">Margem Líquida (%)</Label>
                                                             <Input 
                                                                 id="estimated-net-margin" 
-                                                                type="number" 
-                                                                value={estimatedNetMargin.toFixed(2)} 
+                                                                type="text" 
+                                                                value={estimatedNetMargin.toFixed(2) + '%'} 
                                                                 readOnly 
                                                                 className="bg-slate-800 border-slate-700 text-white cursor-not-allowed" 
                                                             />
@@ -1309,13 +2248,42 @@ const MaquinasVirtuaisCalculator = () => {
                                                     </div>
                                                     <Separator className="my-4 bg-slate-700" />
                                                     <div className="space-y-2 text-sm">
-                                                        <div className="flex justify-between font-semibold text-green-500">
-                                                            <span>Valor do Markup</span>
-                                                            <span>{formatCurrency(markupValue)}</span>
-                                                        </div>
-                                                        <div className="flex justify-between font-semibold text-orange-500">
-                                                            <span>Valor da Comissão</span>
-                                                            <span>{formatCurrency(commissionValue)}</span>
+                                                        <div className="grid grid-cols-2 gap-2">
+                                                            <div className="text-slate-400">Custo Base:</div>
+                                                            <div className="text-right">{formatCurrency(costBreakdown.baseCost)}</div>
+                                                            
+                                                            <div className="text-slate-400">Impostos ({((costBreakdown.taxAmount / costBreakdown.finalPrice) * 100 || 0).toFixed(2)}%):</div>
+                                                            <div className="text-right">{formatCurrency(costBreakdown.taxAmount)}</div>
+                                                            
+                                                            <div className="text-slate-400">Custo Total c/ Impostos:</div>
+                                                            <div className="text-right font-medium">{formatCurrency(costBreakdown.totalCostWithTaxes)}</div>
+                                                            
+                                                            <div className="text-green-400">Markup ({markup}%):</div>
+                                                            <div className="text-right text-green-400 font-medium">+{formatCurrency(costBreakdown.markupAmount)}</div>
+                                                            
+                                                            {costBreakdown.contractDiscount.percentage > 0 && (
+                                                                <>
+                                                                    <div className="text-orange-400">Desconto Contrato ({costBreakdown.contractDiscount.percentage}%):</div>
+                                                                    <div className="text-right text-orange-400">-{formatCurrency(costBreakdown.contractDiscount.amount)}</div>
+                                                                </>
+                                                            )}
+                                                            
+                                                            {costBreakdown.directorDiscount.percentage > 0 && (
+                                                                <>
+                                                                    <div className="text-orange-400">Desconto Diretor ({costBreakdown.directorDiscount.percentage}%):</div>
+                                                                    <div className="text-right text-orange-400">-{formatCurrency(costBreakdown.directorDiscount.amount)}</div>
+                                                                </>
+                                                            )}
+                                                            
+                                                            <div className="border-t border-slate-700 pt-2 font-semibold">Preço Final:</div>
+                                                            <div className="border-t border-slate-700 pt-2 text-right font-bold">{formatCurrency(costBreakdown.finalPrice)}</div>
+                                                            
+                                                            <div className="text-cyan-400 mt-2">Margem Líquida:</div>
+                                                            <div className="text-right mt-2">
+                                                                <span className={`font-bold ${costBreakdown.netMargin > 0 ? 'text-green-500' : 'text-red-500'}`}>
+                                                                    {costBreakdown.netMargin.toFixed(2)}%
+                                                                </span>
+                                                            </div>
                                                         </div>
                                                     </div>
                                                 </CardContent>
@@ -1331,17 +2299,17 @@ const MaquinasVirtuaisCalculator = () => {
                                             <CardContent>
                                                 <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
                                                     <div>
-                                                        <h4 className="text-cyan-400 mb-4">vCPU Windows (por core)</h4>
+                                                        <h4 className="text-cyan-400 mb-2">vCPU Windows (por core)</h4>
                                                         <div>
                                                             <Label>Custo Mensal</Label>
-                                                            <Input defaultValue="45,5" className="bg-slate-800 border-slate-700" />
+                                                            <Input type="text" value={vcpuWindowsCostDisplay} onChange={(e) => { setVcpuWindowsCostDisplay(e.target.value); setVcpuWindowsCost(parseFloat(e.target.value.replace(",", ".")) || 0); }} className="bg-slate-800 border-slate-700" />
                                                         </div>
                                                     </div>
                                                     <div>
-                                                        <h4 className="text-cyan-400 mb-4">vCPU Linux (por core)</h4>
+                                                        <h4 className="text-cyan-400 mb-2">vCPU Linux (por core)</h4>
                                                         <div>
                                                             <Label>Custo Mensal</Label>
-                                                            <Input defaultValue="26,44" className="bg-slate-800 border-slate-700" />
+                                                            <Input type="text" value={vcpuLinuxCostDisplay} onChange={(e) => { setVcpuLinuxCostDisplay(e.target.value); setVcpuLinuxCost(parseFloat(e.target.value.replace(",", ".")) || 0); }} className="bg-slate-800 border-slate-700" />
                                                         </div>
                                                     </div>
                                                 </div>
@@ -1349,7 +2317,7 @@ const MaquinasVirtuaisCalculator = () => {
                                                     <h4 className="text-cyan-400 mb-4">RAM (por GB)</h4>
                                                     <div>
                                                         <Label>Custo Mensal</Label>
-                                                        <Input defaultValue="11,13" className="bg-slate-800 border-slate-700" />
+                                                        <Input type="text" value={ramCostDisplay} onChange={(e) => { setRamCostDisplay(e.target.value); setRamCost(parseFloat(e.target.value.replace(",", ".")) || 0); }} className="bg-slate-800 border-slate-700" />
                                                     </div>
                                                 </div>
                                             </CardContent>
@@ -1366,21 +2334,21 @@ const MaquinasVirtuaisCalculator = () => {
                                                         <h4 className="text-cyan-400 mb-4">HDD SAS</h4>
                                                         <div>
                                                             <Label>Custo Mensal</Label>
-                                                            <Input defaultValue="0,2" className="bg-slate-800 border-slate-700" />
+                                                            <Input type="text" value={hddSasCostDisplay} onChange={(e) => { setHddSasCostDisplay(e.target.value); setHddSasCost(parseFloat(e.target.value.replace(",", ".")) || 0); }} className="bg-slate-800 border-slate-700" />
                                                         </div>
                                                     </div>
                                                     <div>
                                                         <h4 className="text-cyan-400 mb-4">SSD Performance</h4>
                                                         <div>
                                                             <Label>Custo Mensal</Label>
-                                                            <Input defaultValue="0,35" className="bg-slate-800 border-slate-700" />
+                                                            <Input type="text" value={ssdPerformanceCostDisplay} onChange={(e) => { setSsdPerformanceCostDisplay(e.target.value); setSsdPerformanceCost(parseFloat(e.target.value.replace(",", ".")) || 0); }} className="bg-slate-800 border-slate-700" />
                                                         </div>
                                                     </div>
                                                     <div>
                                                         <h4 className="text-cyan-400 mb-4">NVMe</h4>
                                                         <div>
                                                             <Label>Custo Mensal</Label>
-                                                            <Input defaultValue="0,45" className="bg-slate-800 border-slate-700" />
+                                                            <Input type="text" value={nvmeCostDisplay} onChange={(e) => { setNvmeCostDisplay(e.target.value); setNvmeCost(parseFloat(e.target.value.replace(",", ".")) || 0); }} className="bg-slate-800 border-slate-700" />
                                                         </div>
                                                     </div>
                                                 </div>
@@ -1398,14 +2366,14 @@ const MaquinasVirtuaisCalculator = () => {
                                                         <h4 className="text-cyan-400 mb-2">1 Gbps</h4>
                                                         <div>
                                                             <Label>Custo Mensal</Label>
-                                                            <Input defaultValue="0" className="bg-slate-800 border-slate-700" />
+                                                            <Input type="text" value={network1GbpsCostDisplay} onChange={(e) => { setNetwork1GbpsCostDisplay(e.target.value); setNetwork1GbpsCost(parseFloat(e.target.value.replace(",", ".")) || 0); }} className="bg-slate-800 border-slate-700" />
                                                         </div>
                                                     </div>
                                                     <div>
                                                         <h4 className="text-cyan-400 mb-2">10 Gbps</h4>
                                                         <div>
                                                             <Label>Custo Mensal</Label>
-                                                            <Input defaultValue="100" className="bg-slate-800 border-slate-700" />
+                                                            <Input type="text" value={network10GbpsCostDisplay} onChange={(e) => { setNetwork10GbpsCostDisplay(e.target.value); setNetwork10GbpsCost(parseFloat(e.target.value.replace(",", ".")) || 0); }} className="bg-slate-800 border-slate-700" />
                                                         </div>
                                                     </div>
                                                 </CardContent>
@@ -1421,14 +2389,14 @@ const MaquinasVirtuaisCalculator = () => {
                                                             <h4 className="text-cyan-400 mb-2">Windows Server 2022 Standard</h4>
                                                             <div>
                                                                 <Label>Custo Mensal</Label>
-                                                                <Input defaultValue="135" className="bg-slate-800 border-slate-700" />
+                                                                <Input type="text" value={windowsServerCostDisplay} onChange={(e) => { setWindowsServerCostDisplay(e.target.value); setWindowsServerCost(parseFloat(e.target.value.replace(",", ".")) || 0); }} className="bg-slate-800 border-slate-700" />
                                                             </div>
                                                         </div>
                                                         <div>
                                                             <h4 className="text-cyan-400 mb-2">Windows 10 Pro</h4>
                                                             <div>
                                                                 <Label>Custo Mensal</Label>
-                                                                <Input defaultValue="120" className="bg-slate-800 border-slate-700" />
+                                                                <Input type="text" value={windows10ProCostDisplay} onChange={(e) => { setWindows10ProCostDisplay(e.target.value); setWindows10ProCost(parseFloat(e.target.value.replace(",", ".")) || 0); }} className="bg-slate-800 border-slate-700" />
                                                             </div>
                                                         </div>
                                                     </div>
@@ -1437,14 +2405,14 @@ const MaquinasVirtuaisCalculator = () => {
                                                             <h4 className="text-cyan-400 mb-2">Ubuntu Server 22.04 LTS</h4>
                                                             <div>
                                                                 <Label>Custo Mensal</Label>
-                                                                <Input defaultValue="0" className="bg-slate-800 border-slate-700" />
+                                                                <Input type="text" value={ubuntuCostDisplay} onChange={(e) => { setUbuntuCostDisplay(e.target.value); setUbuntuCost(parseFloat(e.target.value.replace(",", ".")) || 0); }} className="bg-slate-800 border-slate-700" />
                                                             </div>
                                                         </div>
                                                         <div>
                                                             <h4 className="text-cyan-400 mb-2">CentOS Stream 9</h4>
                                                             <div>
                                                                 <Label>Custo Mensal</Label>
-                                                                <Input defaultValue="0" className="bg-slate-800 border-slate-700" />
+                                                                <Input type="text" value={centosCostDisplay} onChange={(e) => { setCentosCostDisplay(e.target.value); setCentosCost(parseFloat(e.target.value.replace(",", ".")) || 0); }} className="bg-slate-800 border-slate-700" />
                                                             </div>
                                                         </div>
                                                     </div>
@@ -1453,14 +2421,14 @@ const MaquinasVirtuaisCalculator = () => {
                                                             <h4 className="text-cyan-400 mb-2">Debian 12</h4>
                                                             <div>
                                                                 <Label>Custo Mensal</Label>
-                                                                <Input defaultValue="0" className="bg-slate-800 border-slate-700" />
+                                                                <Input type="text" value={debianCostDisplay} onChange={(e) => { setDebianCostDisplay(e.target.value); setDebianCost(parseFloat(e.target.value.replace(",", ".")) || 0); }} className="bg-slate-800 border-slate-700" />
                                                             </div>
                                                         </div>
                                                         <div>
                                                             <h4 className="text-cyan-400 mb-2">Rocky Linux 9</h4>
                                                             <div>
                                                                 <Label>Custo Mensal</Label>
-                                                                <Input defaultValue="0" className="bg-slate-800 border-slate-700" />
+                                                                <Input type="text" value={rockyLinuxCostDisplay} onChange={(e) => { setRockyLinuxCostDisplay(e.target.value); setRockyLinuxCost(parseFloat(e.target.value.replace(",", ".")) || 0); }} className="bg-slate-800 border-slate-700" />
                                                             </div>
                                                         </div>
                                                     </div>
@@ -1477,7 +2445,7 @@ const MaquinasVirtuaisCalculator = () => {
                                                 <CardContent>
                                                     <div>
                                                         <Label>Custo Mensal</Label>
-                                                        <Input defaultValue="1,25" className="bg-slate-800 border-slate-700" />
+                                                        <Input type="text" value={backupCostPerGbDisplay} onChange={(e) => { setBackupCostPerGbDisplay(e.target.value); setBackupCostPerGb(parseFloat(e.target.value.replace(",", ".")) || 0); }} className="bg-slate-800 border-slate-700" />
                                                     </div>
                                                 </CardContent>
                                             </Card>
@@ -1489,7 +2457,7 @@ const MaquinasVirtuaisCalculator = () => {
                                                 <CardContent>
                                                     <div>
                                                         <Label>Custo Mensal</Label>
-                                                        <Input defaultValue="35" className="bg-slate-800 border-slate-700" />
+                                                        <Input type="text" value={additionalIpCostDisplay} onChange={(e) => { setAdditionalIpCostDisplay(e.target.value); setAdditionalIpCost(parseFloat(e.target.value.replace(",", ".")) || 0); }} className="bg-slate-800 border-slate-700" />
                                                     </div>
                                                 </CardContent>
                                             </Card>
@@ -1504,7 +2472,7 @@ const MaquinasVirtuaisCalculator = () => {
                                                 <CardContent>
                                                     <div>
                                                         <Label>Custo Mensal</Label>
-                                                        <Input defaultValue="15" className="bg-slate-800 border-slate-700" />
+                                                        <Input type="text" value={snapshotCostDisplay} onChange={(e) => { setSnapshotCostDisplay(e.target.value); setSnapshotCost(parseFloat(e.target.value.replace(",", ".")) || 0); }} className="bg-slate-800 border-slate-700" />
                                                     </div>
                                                 </CardContent>
                                             </Card>
@@ -1516,7 +2484,7 @@ const MaquinasVirtuaisCalculator = () => {
                                                 <CardContent>
                                                     <div>
                                                         <Label>Custo Mensal</Label>
-                                                        <Input defaultValue="250" className="bg-slate-800 border-slate-700" />
+                                                        <Input type="text" value={vpnSiteToSiteCostDisplay} onChange={(e) => { setVpnSiteToSiteCostDisplay(e.target.value); setVpnSiteToSiteCost(parseFloat(e.target.value.replace(",", ".")) || 0); }} className="bg-slate-800 border-slate-700" />
                                                     </div>
                                                 </CardContent>
                                             </Card>
@@ -1526,42 +2494,42 @@ const MaquinasVirtuaisCalculator = () => {
                                         <Card className="bg-slate-900/80 border-slate-800 text-white">
                                             <CardHeader>
                                                 <CardTitle className="text-cyan-400">Prazos Contratuais e Descontos</CardTitle>
-                                            </CardHeader>
+                                                </CardHeader>
                                             <CardContent>
                                                 <div className="grid grid-cols-2 lg:grid-cols-3 gap-6">
                                                     <div>
                                                         <h4 className="text-cyan-400 mb-2">12 Meses</h4>
                                                         <div>
                                                             <Label>Desconto (%)</Label>
-                                                            <Input defaultValue="0" className="bg-slate-800 border-slate-700" />
+                                                            <Input value={contractDiscounts[12]} onChange={(e) => setContractDiscounts(prev => ({...prev, 12: parseFloat(e.target.value.replace(",", ".")) || 0}))} className="bg-slate-800 border-slate-700" />
                                                         </div>
                                                     </div>
                                                     <div>
                                                         <h4 className="text-cyan-400 mb-2">24 Meses</h4>
                                                         <div>
                                                             <Label>Desconto (%)</Label>
-                                                            <Input defaultValue="5" className="bg-slate-800 border-slate-700" />
+                                                            <Input value={contractDiscounts[24]} onChange={(e) => setContractDiscounts(prev => ({...prev, 24: parseFloat(e.target.value.replace(",", ".")) || 0}))} className="bg-slate-800 border-slate-700" />
                                                         </div>
                                                     </div>
                                                     <div>
                                                         <h4 className="text-cyan-400 mb-2">36 Meses</h4>
                                                         <div>
                                                             <Label>Desconto (%)</Label>
-                                                            <Input defaultValue="10" className="bg-slate-800 border-slate-700" />
+                                                            <Input value={contractDiscounts[36]} onChange={(e) => setContractDiscounts(prev => ({...prev, 36: parseFloat(e.target.value.replace(",", ".")) || 0}))} className="bg-slate-800 border-slate-700" />
                                                         </div>
                                                     </div>
                                                     <div>
                                                         <h4 className="text-cyan-400 mb-2">48 Meses</h4>
                                                         <div>
                                                             <Label>Desconto (%)</Label>
-                                                            <Input defaultValue="15" className="bg-slate-800 border-slate-700" />
+                                                            <Input value={contractDiscounts[48]} onChange={(e) => setContractDiscounts(prev => ({...prev, 48: parseFloat(e.target.value.replace(",", ".")) || 0}))} className="bg-slate-800 border-slate-700" />
                                                         </div>
                                                     </div>
                                                     <div>
                                                         <h4 className="text-cyan-400 mb-2">60 Meses</h4>
                                                         <div>
                                                             <Label>Desconto (%)</Label>
-                                                            <Input defaultValue="20" className="bg-slate-800 border-slate-700" />
+                                                            <Input value={contractDiscounts[60]} onChange={(e) => setContractDiscounts(prev => ({...prev, 60: parseFloat(e.target.value.replace(",", ".")) || 0}))} className="bg-slate-800 border-slate-700" />
                                                         </div>
                                                     </div>
                                                 </div>
@@ -1578,7 +2546,7 @@ const MaquinasVirtuaisCalculator = () => {
                                                     <h4 className="text-cyan-400 mb-4">Taxa de Setup Geral</h4>
                                                     <div>
                                                         <Label>Valor Base</Label>
-                                                        <Input defaultValue="0" className="bg-slate-800 border-slate-700" />
+                                                        <Input value={setupFee} onChange={(e) => setSetupFee(parseFloat(e.target.value.replace(",", ".")) || 0)} className="bg-slate-800 border-slate-700" />
                                                     </div>
                                                 </div>
                                             </CardContent>
@@ -1594,7 +2562,7 @@ const MaquinasVirtuaisCalculator = () => {
                                                     <h4 className="text-cyan-400 mb-4">Serviço Mensal de Gestão e Suporte</h4>
                                                     <div>
                                                         <Label>Valor Mensal</Label>
-                                                        <Input defaultValue="250" className="bg-slate-800 border-slate-700" />
+                                                        <Input value={managementAndSupportCost} onChange={(e) => setManagementAndSupportCost(parseFloat(e.target.value.replace(",", ".")) || 0)} className="bg-slate-800 border-slate-700" />
                                                     </div>
                                                 </div>
                                             </CardContent>
@@ -1602,13 +2570,75 @@ const MaquinasVirtuaisCalculator = () => {
 
                                         {/* Botão Salvar */}
                                         <div className="flex justify-end">
-                                            <Button className="bg-blue-600 hover:bg-blue-700">
-                                                <Save className="h-4 w-4 mr-2" />
+                                            <Button 
+                                                className="bg-blue-600 hover:bg-blue-700 flex items-center gap-2"
+                                                onClick={async () => {
+                                                    if (!currentUser) {
+                                                        toast.error('Você precisa estar logado para salvar as configurações');
+                                                        return;
+                                                    }
+
+                                                    try {
+                                                        if (!db) {
+                                                            toast.error('Firebase não está disponível');
+                                                            return;
+                                                        }
+
+                                                        const settingsRef = doc(db, 'vmPricingSettings', currentUser.uid);
+                                                        
+                                                        const settingsToSave = {
+                                                            markup,
+                                                            commissionPercentage,
+                                                            setupFee,
+                                                            managementAndSupportCost,
+                                                            vcpuWindowsCost,
+                                                            vcpuLinuxCost,
+                                                            ramCost,
+                                                            hddSasCost,
+                                                            ssdPerformanceCost,
+                                                            nvmeCost,
+                                                            network1GbpsCost,
+                                                            network10GbpsCost,
+                                                            windowsServerCost,
+                                                            windows10ProCost,
+                                                            ubuntuCost,
+                                                            centosCost,
+                                                            debianCost,
+                                                            rockyLinuxCost,
+                                                            backupCostPerGb,
+                                                            additionalIpCost,
+                                                            snapshotCost,
+                                                            vpnSiteToSiteCost,
+                                                            contractDiscounts,
+                                                            taxRegime: selectedTaxRegime,
+                                                            pisCofins: parseFloat(pisCofins.replace(',', '.')) || 0,
+                                                            iss: parseFloat(iss.replace(',', '.')) || 0,
+                                                            csllIr: parseFloat(csllIr.replace(',', '.')) || 0,
+                                                            updatedAt: serverTimestamp(),
+                                                            userId: currentUser.uid,
+                                                            userName: currentUser.email || 'Usuário não identificado'
+                                                        };
+
+                                                        await setDoc(settingsRef, settingsToSave, { merge: true });
+                                                        
+                                                        toast.success('Configurações salvas com sucesso!', {
+                                                            description: 'Suas configurações foram salvas com sucesso no servidor.'
+                                                        });
+                                                    } catch (error) {
+                                                        console.error('Erro ao salvar configurações:', error);
+                                                        toast.error('Erro ao salvar configurações', {
+                                                            description: error instanceof Error ? error.message : 'Ocorreu um erro inesperado.'
+                                                        });
+                                                    }
+                                                }}
+                                            >
+                                                <Save className="h-4 w-4" />
                                                 Salvar Configurações
                                             </Button>
                                         </div>
                                     </div>
                                 </TabsContent>
+
                                 <TabsContent value="proposal">
                                     <div className="space-y-6 mt-6">
                                         <Card className="bg-slate-900/80 border-slate-800 text-white">
@@ -1627,6 +2657,20 @@ const MaquinasVirtuaisCalculator = () => {
                                                     </div>
                                                 ) : (
                                                     <>
+                                                        <div className="mb-4">
+                                                            <Label htmlFor="proposal-status" className="mb-2 block">Status da Proposta</Label>
+                                                            <Select value={selectedStatus} onValueChange={setSelectedStatus}>
+                                                                <SelectTrigger id="proposal-status" className="bg-slate-800 border-slate-700 text-white">
+                                                                    <SelectValue placeholder="Selecione o status" />
+                                                                </SelectTrigger>
+                                                                <SelectContent className="bg-slate-800 text-white">
+                                                                    <SelectItem value="Aguardando aprovação desconto Diretoria">Aguardando aprovação desconto Diretoria</SelectItem>
+                                                                    <SelectItem value="Aguardando Aprovação do Cliente">Aguardando Aprovação do Cliente</SelectItem>
+                                                                    <SelectItem value="Fechado Ganho">Fechado Ganho</SelectItem>
+                                                                    <SelectItem value="Perdido">Perdido</SelectItem>
+                                                                </SelectContent>
+                                                            </Select>
+                                                        </div>
                                                         <Table>
                                                             <TableHeader>
                                                                 <TableRow className="border-slate-700">
@@ -1656,12 +2700,71 @@ const MaquinasVirtuaisCalculator = () => {
                                                             </TableBody>
                                                         </Table>
                                                         
-                                                        <div className="flex justify-between items-center pt-4 border-t border-slate-700">
-                                                            <div className="text-lg font-semibold">
-                                                                Total Setup: <span className="text-green-400">{formatCurrency(addedProducts.reduce((sum, p) => sum + p.setup, 0))}</span>
-                                                            </div>
-                                                            <div className="text-lg font-semibold">
-                                                                Total Mensal: <span className="text-green-400">{formatCurrency(addedProducts.reduce((sum, p) => sum + p.monthly, 0))}</span>
+                                                        {/* Controles de Desconto */}
+                                                        <div className="space-y-4 p-4 bg-slate-800 rounded-lg mt-4">
+                                                            {(currentUser?.role !== 'diretor' && currentUser?.role !== 'admin') && (
+                                                                <div className="flex items-center space-x-2">
+                                                                    <Checkbox
+                                                                        id="salesperson-discount-toggle"
+                                                                        checked={applySalespersonDiscount}
+                                                                        onCheckedChange={(checked) => setApplySalespersonDiscount(!!checked)}
+                                                                    />
+                                                                    <Label htmlFor="salesperson-discount-toggle">Aplicar Desconto Vendedor (5%)</Label>
+                                                                </div>
+                                                            )}
+                                                            {(currentUser?.role === 'diretor' || currentUser?.role === 'admin') && (
+                                                                <div className="space-y-2">
+                                                                    <Label htmlFor="director-discount">Desconto Diretor (%)</Label>
+                                                                    <div className="flex items-center space-x-2">
+                                                                        <Input
+                                                                            id="director-discount"
+                                                                            type="number"
+                                                                            value={directorDiscountPercentage}
+                                                                            onChange={(e) => {
+                                                                                const value = Number(e.target.value);
+                                                                                setDirectorDiscountPercentage(value);
+                                                                                setAppliedDirectorDiscountPercentage(value);
+                                                                            }}
+                                                                            placeholder="0-100"
+                                                                            min="0"
+                                                                            max="100"
+                                                                            className="bg-slate-700 border-slate-600 text-white"
+                                                                        />
+                                                                    </div>
+                                                                </div>
+                                                            )}
+                                                            {currentUser?.role === 'admin' && (
+                                                                <div className="flex items-center space-x-2">
+                                                                    <Checkbox
+                                                                        id="admin-salesperson-discount-toggle"
+                                                                        checked={applySalespersonDiscount}
+                                                                        onCheckedChange={(checked) => setApplySalespersonDiscount(!!checked)}
+                                                                    />
+                                                                    <Label htmlFor="admin-salesperson-discount-toggle">Aplicar Desconto Vendedor (5%)</Label>
+                                                                </div>
+                                                            )}
+                                                        </div>
+                                                        
+                                                        <div className="space-y-2 pt-4 border-t border-slate-700">
+                                                            {applySalespersonDiscount && (
+                                                                <div className="flex justify-between text-orange-400">
+                                                                    <span>Desconto Vendedor (5%):</span>
+                                                                    <span>-{formatCurrency((addedProducts.reduce((sum, p) => sum + p.setup + p.monthly, 0)) * 0.05)}</span>
+                                                                </div>
+                                                            )}
+                                                            {appliedDirectorDiscountPercentage > 0 && (
+                                                                <div className="flex justify-between text-orange-400">
+                                                                    <span>Desconto Diretor ({appliedDirectorDiscountPercentage}%):</span>
+                                                                    <span>-{formatCurrency((addedProducts.reduce((sum, p) => sum + p.setup + p.monthly, 0)) * (applySalespersonDiscount ? 0.95 : 1) * (appliedDirectorDiscountPercentage / 100))}</span>
+                                                                </div>
+                                                            )}
+                                                            <div className="flex justify-between items-center font-bold text-lg">
+                                                                <div>
+                                                                    Total Setup: <span className="text-green-400">{formatCurrency(addedProducts.reduce((sum, p) => sum + p.setup, 0) * (applySalespersonDiscount ? 0.95 : 1) * (1 - appliedDirectorDiscountPercentage / 100))}</span>
+                                                                </div>
+                                                                <div>
+                                                                    Total Mensal: <span className="text-green-400">{formatCurrency(addedProducts.reduce((sum, p) => sum + p.monthly, 0) * (applySalespersonDiscount ? 0.95 : 1) * (1 - appliedDirectorDiscountPercentage / 100))}</span>
+                                                                </div>
                                                             </div>
                                                         </div>
                                                         
@@ -1689,14 +2792,13 @@ const MaquinasVirtuaisCalculator = () => {
                                 </TabsContent>
                             </Tabs>
                         </div>
-
-
-
+                        
                         <div className="flex justify-end gap-4 mt-8">
-                            <Button onClick={handleSaveProposal} className="bg-green-600 hover:bg-green-700"><Save className="h-4 w-4 mr-2" />Salvar Proposta</Button>
                             <Button onClick={() => window.print()} className="bg-blue-600 hover:bg-blue-700" disabled={addedProducts.length === 0}><Download className="h-4 w-4 mr-2" />Gerar PDF</Button>
                             <Button variant="outline" onClick={() => setViewMode('search')}>Cancelar</Button>
                         </div>
+                        </>
+                        )}
                     </>
                 )}
             </div >

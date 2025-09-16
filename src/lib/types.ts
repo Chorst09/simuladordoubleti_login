@@ -1,3 +1,73 @@
+// Client and Account Manager data interfaces
+export interface ClientData {
+  name: string;
+  contact: string;
+  projectName: string;
+  email: string;
+  phone: string;
+  companyName?: string;
+}
+
+export interface AccountManagerData {
+  name: string;
+  email: string;
+  phone: string;
+}
+
+// Product interface for proposals
+export interface ProposalProduct {
+  id: string;
+  type: string;
+  description: string;
+  setup: number;
+  monthly: number;
+  details: {
+    speed?: number;
+    contractTerm?: number;
+    includeInstallation?: boolean;
+    applySalespersonDiscount?: boolean;
+    appliedDirectorDiscountPercentage?: number;
+    includeReferralPartner?: boolean;
+    [key: string]: any;
+  };
+}
+
+export interface Proposal {
+  id: string; // Unique ID for each version, e.g., Prop_MV_0001/2025_v1
+  baseId: string; // Base ID, e.g., Prop_MV_0001/2025
+  version: number;
+  title?: string;
+  client: string | ClientData; // Support both string and object formats for backward compatibility
+  type: string; // Proposal type: RADIO, FIBER, VM, etc.
+  value: number;
+  status: 'Rascunho' | 'Enviada' | 'Em Análise' | 'Aprovada' | 'Rejeitada' | 'Aguardando aprovação desconto Diretoria' | 'Aguardando Aprovação do Cliente' | 'Fechado Ganho' | 'Perdido';
+  createdBy: string; // User ID
+  accountManager: string | AccountManagerData; // Support both string and object formats for backward compatibility
+  createdAt: any; // Firestore Timestamp
+  distributorId?: string;
+  date?: string;
+  expiryDate?: string;
+  // Additional fields used by calculators
+  clientData?: ClientData;
+  products?: ProposalProduct[];
+  items?: ProposalProduct[]; // Alternative field name for products
+  totalSetup?: number;
+  totalMonthly?: number;
+  updatedAt?: string;
+  updatedBy?: string;
+  userId?: string;
+  contractPeriod?: number;
+}
+
+export type UserRole = 'admin' | 'diretor' | 'usuario';
+
+export interface UserProfile {
+  id: string;
+  email: string;
+  name?: string;
+  role: UserRole;
+}
+
 export interface Partner {
   id: number;
   name: string;
@@ -118,4 +188,51 @@ export interface DocumentRequirement {
   mandatory: boolean;
   deadline?: string;
   notes?: string;
+}
+
+// Enhanced Error Response Interfaces for Proposals API
+export type ProposalApiErrorCode = 
+  | 'INDEX_MISSING' 
+  | 'PERMISSION_DENIED' 
+  | 'QUOTA_EXCEEDED' 
+  | 'VALIDATION_ERROR'
+  | 'DATABASE_CONNECTION_ERROR'
+  | 'AUTHENTICATION_REQUIRED'
+  | 'UNKNOWN_ERROR';
+
+export interface ProposalApiErrorDetails {
+  indexUrl?: string;
+  requiredFields?: string[];
+  fallbackAvailable?: boolean;
+  validationErrors?: string[];
+  retryAfter?: number;
+  supportContact?: string;
+  documentationUrl?: string;
+  requiredIndexDefinition?: string;
+}
+
+export interface ProposalApiError {
+  error: string;
+  message: string;
+  code: ProposalApiErrorCode;
+  timestamp: string;
+  requestId?: string;
+  details?: ProposalApiErrorDetails;
+}
+
+export interface IndexErrorInfo {
+  isIndexError: boolean;
+  missingFields?: string[];
+  collection?: string;
+  indexUrl?: string;
+  fallbackStrategy: 'UNORDERED_QUERY' | 'CLIENT_SORT' | 'SIMPLIFIED_QUERY' | 'NONE';
+  requiredIndexDefinition?: string;
+}
+
+export interface QueryFallbackResult {
+  snapshot: any;
+  usedFallback: boolean;
+  fallbackType?: string;
+  performanceImpact?: 'LOW' | 'MEDIUM' | 'HIGH';
+  recommendedAction?: string;
 }
